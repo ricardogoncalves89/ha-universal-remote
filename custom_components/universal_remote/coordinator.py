@@ -15,7 +15,12 @@ from .adapters.base import (
     DeviceState,
     RemoteAdapter,
 )
-from .const import CONF_DEVICE_TYPE, DOMAIN, RECONNECT_INTERVAL_SECONDS
+from .const import (
+    CONF_DEVICE_TYPE,
+    DOMAIN,
+    RECONNECT_INTERVAL_SECONDS,
+    RECONNECT_MAX_INTERVAL_SECONDS,
+)
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -93,6 +98,9 @@ class UniversalRemoteCoordinator(DataUpdateCoordinator[DeviceState]):
             self.adapter.on_source_map_changed = _persist_sources
 
         self._reconnect_task: asyncio.Task | None = None
+        # Set to restart the backoff of a reconnect loop that is sleeping.
+        self._reconnect_reset = asyncio.Event()
+        self.adapter.on_reconnect_needed = self._schedule_reconnect
         self._unsub_adapter: callable | None = None
 
         # Seed the runtime snapshot for the options-change diff so the first
@@ -140,6 +148,8 @@ class UniversalRemoteCoordinator(DataUpdateCoordinator[DeviceState]):
         self.async_set_updated_data(self.adapter.state)
 
     async def async_shutdown(self) -> None:
+        # Disconnecting below must not start a new reconnect loop.
+        self.adapter.on_reconnect_needed = None
         if self._reconnect_task:
             self._reconnect_task.cancel()
         if self._unsub_adapter:
@@ -153,25 +163,49 @@ class UniversalRemoteCoordinator(DataUpdateCoordinator[DeviceState]):
         """Adapter pushed new state — propagate to HA entities."""
         self.async_set_updated_data(state)
 
+    @callback
     def _schedule_reconnect(self) -> None:
+        """Start the reconnect loop, or restart its backoff if running."""
         if self._reconnect_task and not self._reconnect_task.done():
+            self._reconnect_reset.set()
             return
+        self._reconnect_reset.clear()
         self._reconnect_task = self.hass.async_create_background_task(
             self._reconnect_loop(), name=f"{DOMAIN}_reconnect_{self.entry.entry_id}"
         )
 
     async def _reconnect_loop(self) -> None:
+        """Retry until connected, waiting longer after each failure."""
+        delay = RECONNECT_INTERVAL_SECONDS
         while True:
-            await asyncio.sleep(RECONNECT_INTERVAL_SECONDS)
+            try:
+                await asyncio.wait_for(self._reconnect_reset.wait(), delay)
+            except TimeoutError:
+                pass
+            else:
+                self._reconnect_reset.clear()
+                delay = RECONNECT_INTERVAL_SECONDS
+                continue
+
             try:
                 await self.adapter.connect()
-                _LOGGER.info("Reconnected to %s", self.entry.title)
-                return
-            except AdapterConnectionError:
-                continue
-            except AdapterAuthError:
+            except AdapterAuthError as err:
                 _LOGGER.error(
-                    "Auth error reconnecting to %s — re-add the device",
-                    self.entry.title,
+                    "Auth error reconnecting to %s: %s", self.entry.title, err
                 )
+                self.entry.async_start_reauth(self.hass)
                 return
+            except AdapterConnectionError as err:
+                _LOGGER.debug("Reconnect to %s failed: %s", self.entry.title, err)
+            except Exception:  # noqa: BLE001
+                # Never let an unmodelled library error end the loop.
+                _LOGGER.exception(
+                    "Unexpected error reconnecting to %s", self.entry.title
+                )
+            else:
+                # The connection may have dropped again while connect() was
+                # returning; that request only set the event, so honour it.
+                if not self._reconnect_reset.is_set():
+                    _LOGGER.info("Reconnected to %s", self.entry.title)
+                    return
+            delay = min(delay * 2, RECONNECT_MAX_INTERVAL_SECONDS)

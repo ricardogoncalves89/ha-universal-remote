@@ -200,4 +200,5 @@ def canonicalize_button(raw: str) -> str | None:
 
 # Default reconnect / poll behaviour
 RECONNECT_INTERVAL_SECONDS: Final = 10
+RECONNECT_MAX_INTERVAL_SECONDS: Final = 60
 STATE_POLL_INTERVAL_SECONDS: Final = 30

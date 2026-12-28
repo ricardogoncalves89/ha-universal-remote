@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import logging
+from collections.abc import Mapping
 from typing import Any
 
 import voluptuous as vol
@@ -355,6 +356,14 @@ class UniversalRemoteConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
             "credentials_companion": self._user_input.get("credentials_companion"),
             "credentials_airplay": self._user_input.get("credentials_airplay"),
         }
+        if self._reconfigure_entry is not None:
+            # Re-pairing: keep the name the user gave the entry.
+            self._user_input = {
+                **entry_data,
+                CONF_NAME: self._reconfigure_entry.title,
+                "atv_identifier": self._reconfigure_entry.data["atv_identifier"],
+            }
+            return self._finish_reconfigure()
         return self.async_create_entry(
             title=self._atv_chosen.name,
             data=entry_data,
@@ -547,6 +556,50 @@ class UniversalRemoteConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
             },
         )
 
+    # ----- Re-authenticate a device that rejected its stored credentials -----
+
+    async def async_step_reauth(self, entry_data: Mapping[str, Any]) -> FlowResult:
+        """Entry point when the coordinator reports an auth failure."""
+        self._reconfigure_entry = self._get_reconfigure_entry()
+        self._device_type = entry_data[CONF_DEVICE_TYPE]
+        if self._device_type not in (DEVICE_TYPE_LG_WEBOS, DEVICE_TYPE_APPLE_TV):
+            return self.async_abort(reason="reauth_not_supported")
+        return await self.async_step_reauth_confirm()
+
+    async def async_step_reauth_confirm(
+        self, user_input: dict[str, Any] | None = None
+    ) -> FlowResult:
+        """Ask before pairing: the user has to be in front of the TV."""
+        assert self._reconfigure_entry is not None
+        entry = self._reconfigure_entry
+        errors: dict[str, str] = {}
+
+        if user_input is not None:
+            if self._device_type == DEVICE_TYPE_LG_WEBOS:
+                # Drop the rejected key so the TV shows a new pairing prompt.
+                self._user_input = {**entry.data, CONF_CLIENT_KEY: None}
+                return await self.async_step_pair()
+
+            import pyatv
+
+            try:
+                found = await pyatv.scan(
+                    self.hass.loop, identifier=entry.data["atv_identifier"], timeout=5
+                )
+            except Exception:  # noqa: BLE001
+                found = []
+            if found:
+                self._atv_chosen = found[0]
+                return await self.async_step_apple_tv_pair_companion()
+            errors["base"] = "cannot_connect"
+
+        return self.async_show_form(
+            step_id="reauth_confirm",
+            data_schema=vol.Schema({}),
+            errors=errors,
+            description_placeholders={"device": entry.title},
+        )
+
     # ----- Reconfigure existing device -----
 
     async def async_step_reconfigure(
@@ -582,7 +635,12 @@ class UniversalRemoteConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
         self.hass.async_create_task(
             self.hass.config_entries.async_reload(self._reconfigure_entry.entry_id)
         )
-        return self.async_abort(reason="reconfigure_successful")
+        reason = (
+            "reauth_successful"
+            if self.source == config_entries.SOURCE_REAUTH
+            else "reconfigure_successful"
+        )
+        return self.async_abort(reason=reason)
 
 
 class UniversalRemoteOptionsFlow(config_entries.OptionsFlow):

@@ -58,6 +58,10 @@
           "name": "Nome",
           "esphome_service": "Serviço ESPHome"
         }
+      },
+      "reauth_confirm": {
+        "title": "Voltar a emparelhar {device}",
+        "description": "{device} recusou o emparelhamento guardado. Liga-o, fica em frente ao ecrã e carrega em SUBMETER para voltar a emparelhar."
       }
     },
     "error": {
@@ -69,7 +73,9 @@
       "already_configured": "Este dispositivo já está configurado.",
       "device_type_not_implemented": "Este tipo de dispositivo ainda não está implementado.",
       "reconfigure_successful": "Definições atualizadas e integração recarregada.",
-      "no_devices_found": "Não foram encontradas Apple TVs na rede."
+      "no_devices_found": "Não foram encontradas Apple TVs na rede.",
+      "reauth_successful": "Emparelhamento atualizado.",
+      "reauth_not_supported": "Remove este dispositivo e adiciona-o de novo para renovar o emparelhamento."
     }
   },
   "options": {

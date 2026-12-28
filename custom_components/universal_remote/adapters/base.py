@@ -87,6 +87,9 @@ class RemoteAdapter(ABC):
         self._service_caller = service_caller
         self._state = DeviceState()
         self._listeners: list[StateCallback] = []
+        # Set by the coordinator. Adapters call _request_reconnect() when an
+        # established connection drops, or when the device is being woken.
+        self.on_reconnect_needed: Callable[[], None] | None = None
 
     # ----- Lifecycle -----
 
@@ -127,7 +130,19 @@ class RemoteAdapter(ABC):
             except Exception:  # noqa: BLE001  — never let a listener break the adapter
                 pass
 
+    def _request_reconnect(self) -> None:
+        """Ask the coordinator to (re)start its background reconnect loop."""
+        if self.on_reconnect_needed is not None:
+            self.on_reconnect_needed()
+
     # ----- Commands -----
+
+    async def toggle(self) -> None:
+        """Toggle power based on the last known state."""
+        if self._state.powered_on:
+            await self.turn_off()
+        else:
+            await self.turn_on()
 
     @abstractmethod
     async def press_button(self, button: str) -> None:

@@ -64,6 +64,9 @@ class UniversalRemoteRemote(CoordinatorEntity[UniversalRemoteCoordinator], Remot
     async def async_turn_off(self, **kwargs: Any) -> None:
         await self.coordinator.adapter.turn_off()
 
+    async def async_toggle(self, **kwargs: Any) -> None:
+        await self.coordinator.adapter.toggle()
+
     async def async_send_command(self, command: Iterable[str], **kwargs: Any) -> None:
         """Send one or more button names.
 

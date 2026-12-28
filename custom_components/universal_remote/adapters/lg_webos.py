@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import time
 from typing import Any
 
 from aiowebostv import WebOsClient
@@ -33,6 +34,10 @@ from .base import (
 )
 
 _LOGGER = logging.getLogger(__name__)
+
+# After Wake-on-LAN the TV refuses connections while it boots. Failures inside
+# this window don't flip the optimistic "on" state back to "off".
+_WAKE_GRACE_SECONDS = 30
 
 
 # Canonical button -> LG WebOS button code (the strings webostv.button accepts).
@@ -124,6 +129,7 @@ class LGWebOSAdapter(RemoteAdapter):
         self._mac: str | None = config.get(CONF_MAC)
         self._client: WebOsClient | None = None
         self._connect_lock = asyncio.Lock()
+        self._wake_deadline: float = 0.0
         # Internal map: source label -> (kind, identifier).
         # kind is "app" or "input"; identifier is the webOS-internal ID.
         # Built on every state update by _on_tv_state.
@@ -150,12 +156,22 @@ class LGWebOSAdapter(RemoteAdapter):
             if self._client and self._is_connected_safe():
                 return
 
-            self._client = WebOsClient(self._host, self._client_key)
+            await self._drop_client()
+
+            client = WebOsClient(self._host, self._client_key)
+
+            # Bound to this client so a late callback from a replaced one
+            # can't overwrite the state of its successor.
+            async def _on_state(tv_state: Any) -> None:
+                if self._client is client:
+                    await self._on_tv_state(tv_state)
+
+            self._client = client
             # register_state_update_callback is async in aiowebostv 0.7+ — must be awaited.
-            await self._client.register_state_update_callback(self._on_tv_state)
+            await client.register_state_update_callback(_on_state)
 
             try:
-                await self._client.connect()
+                await client.connect()
             except WebOsTvPairError as err:
                 _LOGGER.warning("LG TV at %s refused pairing: %s", self._host, err)
                 self._client = None
@@ -171,6 +187,7 @@ class LGWebOSAdapter(RemoteAdapter):
                 # Clear the client so we don't leave a corrupt instance around — calling
                 # is_connected() on it later can re-raise the same exception.
                 self._client = None
+                self._mark_unreachable()
                 raise AdapterConnectionError(
                     f"Unable to connect to TV: {type(err).__name__}: {err}"
                 ) from err
@@ -180,17 +197,36 @@ class LGWebOSAdapter(RemoteAdapter):
                 self._client_key = self._client.client_key
                 self._state.extra_attributes["client_key"] = self._client_key
 
+            self._wake_deadline = 0.0
             self._state.available = True
             self._notify()
 
+    async def _drop_client(self) -> None:
+        """Forget the current client and close it, ignoring its errors."""
+        client, self._client = self._client, None
+        if client is None:
+            return
+        try:
+            await client.disconnect()
+        except Exception:  # noqa: BLE001
+            _LOGGER.debug("Error closing LG client", exc_info=True)
+
+    def _mark_unreachable(self) -> None:
+        """Report the TV as off after losing (or failing to get) a connection.
+
+        `available` stays True: HA silently drops commands for unavailable
+        entities, which would make it impossible to wake the TV from the card.
+        """
+        self._state.available = True
+        if time.monotonic() >= self._wake_deadline:
+            self._state.powered_on = False
+            self._state.current_app_id = None
+            self._state.current_source = None
+        self._notify()
+
     async def disconnect(self) -> None:
         async with self._connect_lock:
-            if self._client:
-                try:
-                    await self._client.disconnect()
-                except Exception:  # noqa: BLE001
-                    _LOGGER.debug("Error during disconnect", exc_info=True)
-                self._client = None
+            await self._drop_client()
             self._state.available = False
             self._notify()
 
@@ -215,21 +251,21 @@ class LGWebOSAdapter(RemoteAdapter):
         a user-facing label back to its webOS-internal id (and type) when
         select_source is called.
         """
+        if self._client is None or self._client.connection is None:
+            # aiowebostv reports a cleared state when the connection closes.
+            # Don't parse it: it would wipe the known sources.
+            self._mark_unreachable()
+            self._request_reconnect()
+            return
+
         s = self._state
         s.available = True
 
-        # Infer power state
-        power_state = getattr(tv_state, "power_state", None)
-        if isinstance(power_state, dict):
-            state_str = power_state.get("state")
-            if state_str == "Power Off":
-                s.powered_on = False
-            elif state_str in ("Active", "Active Standby", "Screen Off"):
-                s.powered_on = True
+        # aiowebostv already reconciles the power state and foreground app
+        # across webOS versions (standby states count as off).
+        s.powered_on = bool(tv_state.is_on)
 
         app_id = getattr(tv_state, "current_app_id", None)
-        if app_id:
-            s.powered_on = True
         s.current_app_id = app_id
 
         s.muted = getattr(tv_state, "muted", None)
@@ -317,18 +353,18 @@ class LGWebOSAdapter(RemoteAdapter):
     async def press_button(self, button: str) -> None:
         # Power buttons short-circuit
         if button == Button.POWER:
-            # The single source of truth is the websocket: if we have a live
-            # connection, the TV is reachable (=on); if not, it's off or
-            # unreachable (=needs WoL). We DON'T trust self._state.powered_on
-            # alone because the state callback can lag the actual TV state by
-            # tens of seconds in some scenarios (e.g. TV woken via remote).
+            # No live connection means the TV is off or in standby (=needs
+            # WoL). With one, powered_on is current, and can still be False
+            # because some models keep the socket open in standby.
             #
             # Try a probe connection first to handle the "user turned TV on
             # via physical remote" case. If we can connect, the TV is on,
             # so toggle means turn off.
             try:
                 await self._ensure_connected()
-                has_live_connection = self._is_connected_safe()
+                has_live_connection = (
+                    self._is_connected_safe() and self._state.powered_on is not False
+                )
             except AdapterConnectionError:
                 has_live_connection = False
 
@@ -362,6 +398,9 @@ class LGWebOSAdapter(RemoteAdapter):
             return
 
         raise UnsupportedButtonError(f"LG WebOS adapter does not support button {button!r}")
+
+    async def toggle(self) -> None:
+        await self.press_button(Button.POWER)
 
     async def turn_on(self) -> None:
         """Turn the TV on.
@@ -402,8 +441,11 @@ class LGWebOSAdapter(RemoteAdapter):
                 # Optimistically mark TV as on so the next POWER toggle has a
                 # chance to take effect. The next state callback will correct
                 # this if we were wrong.
+                self._wake_deadline = time.monotonic() + _WAKE_GRACE_SECONDS
                 self._state.powered_on = True
                 self._notify()
+                if not self._is_connected_safe():
+                    self._request_reconnect()
                 return
             except Exception as err:  # noqa: BLE001
                 raise AdapterConnectionError(
@@ -436,14 +478,14 @@ class LGWebOSAdapter(RemoteAdapter):
         the command twice (unnecessary).
         """
         _LOGGER.debug("turn_off: ensuring connection then sending power_off")
+        self._wake_deadline = 0.0
         try:
             await self._ensure_connected()
         except AdapterConnectionError as err:
             # TV already unreachable — assume already off.
             _LOGGER.debug("turn_off: TV unreachable, treating as already off: %s", err)
-            self._state.powered_on = False
-            self._state.available = False
-            self._notify()
+            self._mark_unreachable()
+            self._request_reconnect()
             return
 
         try:
@@ -459,15 +501,9 @@ class LGWebOSAdapter(RemoteAdapter):
 
         # Optimistically mark TV as off and tear down the dead socket so the
         # next command starts clean.
-        self._state.powered_on = False
-        self._state.available = False
-        self._notify()
-        try:
-            if self._client:
-                await self._client.disconnect()
-        except Exception:  # noqa: BLE001
-            pass
-        self._client = None
+        await self._drop_client()
+        self._mark_unreachable()
+        self._request_reconnect()
 
     async def volume_up(self) -> None:
         await self._safe_send(lambda c: c.volume_up())
@@ -574,19 +610,14 @@ class LGWebOSAdapter(RemoteAdapter):
         ) as first_err:
             _LOGGER.debug("First attempt failed (stale connection?), retrying: %s", first_err)
             # Force reconnect and retry once.
-            try:
-                if self._client:
-                    await self._client.disconnect()
-            except Exception:  # noqa: BLE001
-                pass
-            self._client = None
-            self._state.available = False
-            self._notify()
+            await self._drop_client()
 
             try:
                 await self.connect()
                 await action(self._client)
             except Exception as retry_err:  # noqa: BLE001
+                if not self._is_connected_safe():
+                    self._request_reconnect()
                 raise AdapterConnectionError(
                     f"Command failed after retry: {retry_err}"
                 ) from retry_err

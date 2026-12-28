@@ -58,6 +58,10 @@
           "name": "Name",
           "esphome_service": "ESPHome service"
         }
+      },
+      "reauth_confirm": {
+        "title": "Pair {device} again",
+        "description": "{device} rejected the stored pairing. Turn it on, stay in front of it and press SUBMIT to pair again."
       }
     },
     "error": {
@@ -69,7 +73,9 @@
       "already_configured": "This device is already configured.",
       "device_type_not_implemented": "This device type isn't implemented yet.",
       "reconfigure_successful": "Settings updated and integration reloaded.",
-      "no_devices_found": "No Apple TVs were found on the network."
+      "no_devices_found": "No Apple TVs were found on the network.",
+      "reauth_successful": "Pairing updated.",
+      "reauth_not_supported": "Remove this device and add it again to renew the pairing."
     }
   },
   "options": {

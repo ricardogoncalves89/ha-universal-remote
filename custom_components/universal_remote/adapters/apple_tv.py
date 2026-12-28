@@ -23,11 +23,12 @@ from __future__ import annotations
 
 import asyncio
 import logging
+from collections.abc import Awaitable, Callable
 from typing import Any
 
 import pyatv
 from pyatv import exceptions as pyatv_exceptions
-from pyatv.const import Protocol
+from pyatv.const import PowerState, Protocol
 from pyatv.interface import AppleTV, DeviceListener, PowerListener, PushListener
 
 from ..const import (
@@ -43,6 +44,14 @@ from .base import (
 )
 
 _LOGGER = logging.getLogger(__name__)
+
+# Errors that mean the pyatv connection is dead and the command never ran.
+_DEAD_CONNECTION_ERRORS = (
+    pyatv_exceptions.BlockedStateError,
+    pyatv_exceptions.ConnectionFailedError,
+    pyatv_exceptions.ConnectionLostError,
+    ConnectionError,
+)
 
 
 # Config keys specific to Apple TV
@@ -102,6 +111,9 @@ class AppleTVAdapter(RemoteAdapter):
 
         self._atv: AppleTV | None = None
         self._connect_lock = asyncio.Lock()
+        # pyatv only keeps weak references to listeners, so we must own them
+        # or they are garbage-collected and no callback ever fires.
+        self._atv_listeners: tuple[Any, ...] = ()
         # Apps map maintained by push updater — apple_id -> display name
         self._app_map: dict[str, str] = {}
         # Source map (label -> app_id) for select_source
@@ -148,11 +160,13 @@ class AppleTVAdapter(RemoteAdapter):
                     loop, identifier=self._identifier, timeout=5
                 )
             except Exception as err:  # noqa: BLE001
+                self._mark_unreachable()
                 raise AdapterConnectionError(
                     f"Scan for Apple TV failed: {err}"
                 ) from err
 
             if not atvs:
+                self._mark_unreachable()
                 raise AdapterConnectionError(
                     f"Apple TV {self._identifier!r} not found on the network"
                 )
@@ -177,14 +191,19 @@ class AppleTVAdapter(RemoteAdapter):
                 ) from err
             except Exception as err:  # noqa: BLE001
                 self._atv = None
+                self._mark_unreachable()
                 raise AdapterConnectionError(
                     f"Unable to connect to Apple TV: {type(err).__name__}: {err}"
                 ) from err
 
             # Register listeners — these push state changes to _on_*.
-            self._atv.listener = _DeviceCallback(self)
-            self._atv.power.listener = _PowerCallback(self)
-            self._atv.push_updater.listener = _PushCallback(self)
+            device_cb = _DeviceCallback(self, self._atv)
+            power_cb = _PowerCallback(self)
+            push_cb = _PushCallback(self)
+            self._atv_listeners = (device_cb, power_cb, push_cb)
+            self._atv.listener = device_cb
+            self._atv.power.listener = power_cb
+            self._atv.push_updater.listener = push_cb
             try:
                 self._atv.push_updater.start()
             except Exception:  # noqa: BLE001
@@ -196,7 +215,8 @@ class AppleTVAdapter(RemoteAdapter):
             self._log_capabilities()
 
             self._state.available = True
-            # Power state and app metadata will arrive via the listeners.
+            # Later changes arrive via the listeners.
+            self._read_power_state()
             self._notify()
 
             # Trigger an initial fetch so we don't sit at "unknown" until the
@@ -244,18 +264,45 @@ class AppleTVAdapter(RemoteAdapter):
 
     async def disconnect(self) -> None:
         async with self._connect_lock:
-            if self._atv is not None:
-                try:
-                    self._atv.push_updater.stop()
-                except Exception:  # noqa: BLE001
-                    pass
-                try:
-                    self._atv.close()
-                except Exception:  # noqa: BLE001
-                    pass
-                self._atv = None
+            self._drop_atv()
             self._state.available = False
             self._notify()
+
+    def _drop_atv(self) -> None:
+        """Forget the current connection and release its resources."""
+        # Cleared first so the close callback is recognised as our own.
+        atv, self._atv = self._atv, None
+        self._atv_listeners = ()
+        if atv is None:
+            return
+        try:
+            atv.push_updater.stop()
+        except Exception:  # noqa: BLE001
+            pass
+        try:
+            atv.close()
+        except Exception:  # noqa: BLE001
+            pass
+
+    def _mark_unreachable(self) -> None:
+        """Report an unknown power state while there is no connection.
+
+        `available` stays True: HA silently drops commands for unavailable
+        entities, so a button press could never reconnect on demand.
+        """
+        self._state.available = True
+        self._state.powered_on = None
+        self._notify()
+
+    def _read_power_state(self) -> None:
+        try:
+            state = self._atv.power.power_state  # type: ignore[union-attr]
+        except Exception:  # noqa: BLE001
+            return
+        if state == PowerState.On:
+            self._state.powered_on = True
+        elif state == PowerState.Off:
+            self._state.powered_on = False
 
     # ----- State callbacks (called by listeners below) -----
 
@@ -290,19 +337,13 @@ class AppleTVAdapter(RemoteAdapter):
             pass
         self._notify()
 
-    def _on_connection_lost(self, exc: Exception | None) -> None:
-        _LOGGER.warning("Apple TV connection lost: %s", exc)
-        self._state.available = False
-        self._state.powered_on = None
-        # Drop the client so next command forces a reconnect.
-        self._atv = None
-        self._notify()
-
-    def _on_connection_closed(self) -> None:
-        _LOGGER.debug("Apple TV connection closed cleanly")
-        self._state.available = False
-        self._atv = None
-        self._notify()
+    def _on_connection_down(self, atv: AppleTV, exc: Exception | None) -> None:
+        if self._atv is not atv:
+            return  # we closed it, or it was already replaced
+        _LOGGER.warning("Apple TV connection lost: %s", exc or "closed by device")
+        self._drop_atv()
+        self._mark_unreachable()
+        self._request_reconnect()
 
     # ----- Hardcoded app list -----
     #
@@ -448,18 +489,21 @@ class AppleTVAdapter(RemoteAdapter):
                 f"pyatv RemoteControl has no method {method_name!r}"
             )
         try:
-            await method()
+            await self._run(lambda atv: getattr(atv.remote_control, method_name)())
         except Exception as err:  # noqa: BLE001
             raise AdapterConnectionError(
                 f"{button} failed: {type(err).__name__}: {err}"
             ) from err
+
+    async def toggle(self) -> None:
+        await self.press_button(Button.POWER)
 
     async def turn_on(self) -> None:
         await self._ensure_connected()
         if self._atv is None or self._atv.power is None:
             raise AdapterConnectionError("Power facade not available")
         try:
-            await self._atv.power.turn_on()
+            await self._run(lambda atv: atv.power.turn_on())
             self._state.powered_on = True
             self._notify()
         except Exception as err:  # noqa: BLE001
@@ -472,7 +516,7 @@ class AppleTVAdapter(RemoteAdapter):
         if self._atv is None or self._atv.power is None:
             raise AdapterConnectionError("Power facade not available")
         try:
-            await self._atv.power.turn_off()
+            await self._run(lambda atv: atv.power.turn_off())
             self._state.powered_on = False
             self._notify()
         except Exception as err:  # noqa: BLE001
@@ -489,7 +533,7 @@ class AppleTVAdapter(RemoteAdapter):
                 "Audio facade not available — pair the AirPlay protocol"
             )
         try:
-            await audio.volume_up()
+            await self._run(lambda atv: atv.audio.volume_up())
             # Track current volume for future mute toggle.
             self._snapshot_volume()
         except Exception as err:  # noqa: BLE001
@@ -506,7 +550,7 @@ class AppleTVAdapter(RemoteAdapter):
                 "Audio facade not available — pair the AirPlay protocol"
             )
         try:
-            await audio.volume_down()
+            await self._run(lambda atv: atv.audio.volume_down())
             self._snapshot_volume()
         except Exception as err:  # noqa: BLE001
             raise AdapterConnectionError(
@@ -522,7 +566,7 @@ class AppleTVAdapter(RemoteAdapter):
                 "Audio facade not available — pair the AirPlay protocol"
             )
         try:
-            await audio.set_volume(level * 100)
+            await self._run(lambda atv: atv.audio.set_volume(level * 100))
             if level > 0:
                 self._last_known_volume = level * 100
         except Exception as err:  # noqa: BLE001
@@ -547,10 +591,10 @@ class AppleTVAdapter(RemoteAdapter):
             if muted:
                 # Save the current volume before zeroing it.
                 self._snapshot_volume()
-                await audio.set_volume(0)
+                await self._run(lambda atv: atv.audio.set_volume(0))
             else:
                 restore_to = self._last_known_volume or 30.0
-                await audio.set_volume(restore_to)
+                await self._run(lambda atv: atv.audio.set_volume(restore_to))
         except Exception as err:  # noqa: BLE001
             raise AdapterConnectionError(
                 f"mute({muted}) failed: {type(err).__name__}: {err}"
@@ -579,7 +623,7 @@ class AppleTVAdapter(RemoteAdapter):
         if apps_facade is None:
             raise AdapterConnectionError("apps facade not available")
         try:
-            await apps_facade.launch_app(app_id)
+            await self._run(lambda atv: atv.apps.launch_app(app_id))
         except Exception as err:  # noqa: BLE001
             raise AdapterConnectionError(
                 f"launch_app({source!r}) failed: {type(err).__name__}: {err}"
@@ -600,6 +644,31 @@ class AppleTVAdapter(RemoteAdapter):
         if self._atv is None:
             await self.connect()
 
+    async def _run(self, action: Callable[[AppleTV], Awaitable[Any]]) -> None:
+        """Run a command, reconnecting and retrying once on a dead connection.
+
+        Timeouts are not retried: the Apple TV may have acted on the command
+        (e.g. volume at its limit never confirms the change).
+        """
+        await self._ensure_connected()
+        atv = self._atv
+        if atv is None:
+            raise AdapterConnectionError("Apple TV connection dropped")
+        try:
+            await action(atv)
+        except _DEAD_CONNECTION_ERRORS as err:
+            _LOGGER.debug("Dead Apple TV connection (%r), reconnecting", err)
+            if self._atv is atv:
+                self._drop_atv()
+            try:
+                await self._ensure_connected()
+            except AdapterConnectionError:
+                self._request_reconnect()
+                raise
+            if self._atv is None:
+                raise
+            await action(self._atv)
+
 
 # ----- Listener glue -----
 #
@@ -609,16 +678,17 @@ class AppleTVAdapter(RemoteAdapter):
 
 
 class _DeviceCallback(DeviceListener):
-    """Bridge pyatv's DeviceListener to AppleTVAdapter._on_connection_*."""
+    """Bridge pyatv's DeviceListener to AppleTVAdapter._on_connection_down."""
 
-    def __init__(self, adapter: AppleTVAdapter) -> None:
+    def __init__(self, adapter: AppleTVAdapter, atv: AppleTV) -> None:
         self._adapter = adapter
+        self._atv = atv
 
     def connection_lost(self, exception: Exception) -> None:
-        self._adapter._on_connection_lost(exception)
+        self._adapter._on_connection_down(self._atv, exception)
 
     def connection_closed(self) -> None:
-        self._adapter._on_connection_closed()
+        self._adapter._on_connection_down(self._atv, None)
 
 
 class _PowerCallback(PowerListener):
