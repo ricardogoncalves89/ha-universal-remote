@@ -1,5 +1,5 @@
 /**
- * Universal Remote Card v0.7.0
+ * Universal Remote Card v0.8.0
  *
  * Physical-remote-style Lovelace card for the Universal Remote
  * Home Assistant integration. Mobile-first, light/dark themed.
@@ -34,6 +34,7 @@ const ICONS = {
     list: `<path d="M3 5h18v2H3zm0 6h18v2H3zm0 6h18v2H3z" />`,
     power: `<path d="M13 3h-2v10h2V3zm4.83 2.17l-1.42 1.42A6.92 6.92 0 0 1 19 12a7 7 0 0 1-14 0 6.92 6.92 0 0 1 2.59-5.41L6.17 5.17A9 9 0 1 0 21 12a8.94 8.94 0 0 0-3.17-6.83z"/>`,
     keypad: `<path d="M5 7h2v2H5V7zm6 0h2v2h-2V7zm6 0h2v2h-2V7zM5 11h2v2H5v-2zm6 0h2v2h-2v-2zm6 0h2v2h-2v-2zM5 15h2v2H5v-2zm6 0h2v2h-2v-2zm6 0h2v2h-2v-2z"/>`,
+    dpad: `<path d="M12 2l4 5H8zm0 20l-4-5h8zM2 12l5-4v8zm20 0l-5 4V8zM12 9.5a2.5 2.5 0 1 0 0 5 2.5 2.5 0 0 0 0-5z"/>`,
     home: `<path d="M10 20v-6h4v6h5v-8h3L12 3 2 12h3v8z"/>`,
     volume: `<path d="M3 9v6h4l5 5V4L7 9H3zm13.5 3A4.5 4.5 0 0 0 14 7.97v8.05c1.48-.73 2.5-2.25 2.5-4.02z"/>`,
     plus: `<path d="M19 13h-6v6h-2v-6H5v-2h6V5h2v6h6v2z"/>`,
@@ -333,6 +334,40 @@ class UniversalRemoteCard extends HTMLElement {
     }
 
     // ---------------------------------------------------------
+    // Keypad / color buttons
+    // ---------------------------------------------------------
+
+    // The integration lists what each device accepts in the remote's
+    // `supported_buttons`. Other remotes (Broadlink, ...) don't have that
+    // attribute, so everything is assumed to work there.
+    _supports(cmd) {
+        const r = this._currentRemote();
+        if (!r) return true;
+        if (r.commands && r.commands[cmd]) return true;
+        const state = this._hass && this._hass.states[r.entity];
+        const list = state && state.attributes.supported_buttons;
+        return !Array.isArray(list) || list.includes(cmd);
+    }
+
+    _updateButtons() {
+        const root = this.shadowRoot;
+        const hasKeypad = this._supports("NUM_1");
+        const open = !!this._keypadOpen && hasKeypad;
+
+        root.querySelector(".nav").classList.toggle("show-numpad", open);
+        const btn = root.querySelector("[data-keypad]");
+        btn.disabled = !hasKeypad;
+        if (btn.getAttribute("aria-pressed") !== String(open)) {
+            btn.setAttribute("aria-pressed", String(open));
+            btn.innerHTML = svg(open ? ICONS.dpad : ICONS.keypad);
+        }
+
+        root.querySelector(".row-colors").style.display = this._supports("RED")
+            ? ""
+            : "none";
+    }
+
+    // ---------------------------------------------------------
     // State updates
     // ---------------------------------------------------------
     _updateState() {
@@ -409,6 +444,7 @@ class UniversalRemoteCard extends HTMLElement {
             }
         }
 
+        this._updateButtons();
         this._updateStatus();
     }
 
@@ -577,15 +613,25 @@ class UniversalRemoteCard extends HTMLElement {
                     <div class="row row-3">
                         <button class="btn btn-pill" data-cmd="MENU" aria-label="Menu">${svg(ICONS.list)}</button>
                         <button class="btn btn-pill btn-power" data-toggle aria-label="Power">${svg(ICONS.power)}</button>
-                        <button class="btn btn-pill" data-cmd="GUIDE" aria-label="Keypad">${svg(ICONS.keypad)}</button>
+                        <button class="btn btn-pill btn-keypad" data-keypad aria-label="Keypad">${svg(ICONS.keypad)}</button>
                     </div>
 
+                    <div class="nav">
                     <div class="dpad">
                         <button class="btn btn-arrow dpad-up" data-cmd="UP" aria-label="Up">${svg(ICONS.up)}</button>
                         <button class="btn btn-arrow dpad-left" data-cmd="LEFT" aria-label="Left">${svg(ICONS.left)}</button>
                         <button class="btn btn-ok dpad-ok" data-cmd="OK">OK</button>
                         <button class="btn btn-arrow dpad-right" data-cmd="RIGHT" aria-label="Right">${svg(ICONS.right)}</button>
                         <button class="btn btn-arrow dpad-down" data-cmd="DOWN" aria-label="Down">${svg(ICONS.down)}</button>
+                    </div>
+                    <div class="numpad">
+                        ${[1, 2, 3, 4, 5, 6, 7, 8, 9]
+                            .map((n) => `<button class="btn btn-num" data-cmd="NUM_${n}">${n}</button>`)
+                            .join("")}
+                        <button class="btn" data-cmd="GUIDE">GUIDE</button>
+                        <button class="btn btn-num" data-cmd="NUM_0">0</button>
+                        <button class="btn" data-cmd="OK">OK</button>
+                    </div>
                     </div>
 
                     <div class="row row-2">
@@ -619,6 +665,13 @@ class UniversalRemoteCard extends HTMLElement {
                         <button class="btn btn-pill" data-cmd="PREVIOUS" aria-label="Previous">${svg(ICONS.prev)}</button>
                         <button class="btn btn-pill btn-playpause" data-playpause aria-label="Play">${svg(ICONS.play)}</button>
                         <button class="btn btn-pill" data-cmd="NEXT" aria-label="Next">${svg(ICONS.next)}</button>
+                    </div>
+
+                    <div class="row row-colors">
+                        <button class="btn btn-color color-red" data-cmd="RED" aria-label="Red"></button>
+                        <button class="btn btn-color color-green" data-cmd="GREEN" aria-label="Green"></button>
+                        <button class="btn btn-color color-yellow" data-cmd="YELLOW" aria-label="Yellow"></button>
+                        <button class="btn btn-color color-blue" data-cmd="BLUE" aria-label="Blue"></button>
                     </div>
                 </div>
             </ha-card>
@@ -662,6 +715,12 @@ class UniversalRemoteCard extends HTMLElement {
         });
         this.shadowRoot.querySelectorAll("[data-playpause]").forEach((el) => {
             el.addEventListener("click", () => this._playPause());
+        });
+        const keypadBtn = this.shadowRoot.querySelector("[data-keypad]");
+        keypadBtn.addEventListener("click", () => {
+            this._haptic();
+            this._keypadOpen = !this._keypadOpen;
+            this._updateButtons();
         });
         const select = this.shadowRoot.querySelector(".title-select");
         if (select) {
@@ -840,6 +899,22 @@ class UniversalRemoteCard extends HTMLElement {
                 column-gap: 4px;
                 margin: 8px 0;
             }
+            /* D-pad and keypad share one grid cell, so switching between
+               them never moves the buttons below. */
+            .nav { display: grid; align-items: center; margin: 8px 0; }
+            .nav > * { grid-area: 1 / 1; }
+            .nav .dpad { margin: 0; }
+            .nav .numpad { visibility: hidden; }
+            .nav.show-numpad .numpad { visibility: visible; }
+            .nav.show-numpad .dpad { visibility: hidden; }
+            .numpad {
+                display: grid;
+                grid-template-columns: repeat(3, 1fr);
+                gap: 8px var(--urc-gap);
+            }
+            .numpad .btn { height: 44px; }
+            .btn-num { font-size: 1.2rem; font-weight: 600; }
+            .btn:disabled { opacity: 0.35; pointer-events: none; }
             .dpad-up    { grid-area: 1 / 2 / 2 / 3; }
             .dpad-left  { grid-area: 2 / 1 / 3 / 2; justify-self: end; }
             .dpad-ok    { grid-area: 2 / 2 / 3 / 3; }
@@ -935,6 +1010,13 @@ class UniversalRemoteCard extends HTMLElement {
             }
             .col-center .btn { width: 100%; }
             .row-media .btn { height: 46px; }
+            .row-colors { grid-template-columns: repeat(4, 1fr); margin-top: 4px; }
+            .btn-color { height: 30px; border-radius: 15px; }
+            .btn-color:active { opacity: 0.7; }
+            .color-red,    .color-red:active    { background: #d8454a; }
+            .color-green,  .color-green:active  { background: #3a9d4a; }
+            .color-yellow, .color-yellow:active { background: #e6b422; }
+            .color-blue,   .color-blue:active   { background: #2f6fd0; }
         `;
     }
 }
@@ -1363,7 +1445,7 @@ if (
 }
 
 console.info(
-    "%c UNIVERSAL-REMOTE-CARD %c v0.7.0 ",
+    "%c UNIVERSAL-REMOTE-CARD %c v0.8.0 ",
     "color: white; background: #d8454a; padding: 2px 4px; border-radius: 3px 0 0 3px;",
     "color: white; background: #444; padding: 2px 4px; border-radius: 0 3px 3px 0;",
 );

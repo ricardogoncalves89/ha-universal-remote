@@ -150,6 +150,10 @@ CC0 collection via jsDelivr); HDMI sources show their full label
 (`HDMI 1`, `HDMI ARC`); Live TV gets a TV icon; everything else falls
 back to a neutral initials pill.
 
+The keypad button (top right) switches the arrows / OK area to a numeric
+keypad and back, and the color keys sit at the bottom. Both are turned off
+automatically for devices that don't support them (e.g. Apple TV).
+
 ## Architecture
 
 ```
