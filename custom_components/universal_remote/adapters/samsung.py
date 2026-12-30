@@ -362,6 +362,34 @@ class SamsungTizenAdapter(RemoteAdapter):
             _LOGGER.debug("Samsung TCP probe unexpected error: %s", err)
             return False
 
+    async def _get_power_state(self) -> str | None:
+        """Read `PowerState` from the TV's REST endpoint ("on", "standby").
+
+        An open port does NOT mean the TV is on: many models keep the
+        network chip (and port 8002) alive in standby, and KEY_POWER is a
+        toggle, so sending it blindly wakes a TV that is already off.
+
+        Returns None when the TV can't be reached or its firmware doesn't
+        report the field — callers must treat that as "unknown".
+        """
+        try:
+            import aiohttp
+
+            timeout = aiohttp.ClientTimeout(total=self.PROBE_TIMEOUT_SECONDS)
+            async with aiohttp.ClientSession(timeout=timeout) as session:
+                async with session.get(
+                    f"http://{self._host}:8001/api/v2/"
+                ) as resp:
+                    data = await resp.json(content_type=None)
+            state = data["device"]["PowerState"]
+        except Exception as err:  # noqa: BLE001
+            _LOGGER.debug(
+                "Samsung PowerState unavailable: %s: %s",
+                type(err).__name__, err,
+            )
+            return None
+        return state.lower() if isinstance(state, str) and state else None
+
     async def _is_alive_safe(self) -> bool:
         """Wrap is_alive() defensively."""
         if self._remote is None:
@@ -498,6 +526,15 @@ class SamsungTizenAdapter(RemoteAdapter):
 
     async def press_button(self, button: str) -> None:
         if button == Button.POWER:
+            # Reachable but in standby: KEY_POWER is a toggle, so it wakes
+            # the TV. turn_off() would (rightly) do nothing here.
+            if await self._get_power_state() == "standby":
+                _LOGGER.debug("Samsung POWER toggle: standby -> KEY_POWER")
+                await self._send_key("KEY_POWER")
+                self._state.powered_on = True
+                self._notify()
+                return
+
             # Lightweight TCP probe to decide direction. No WS handshake,
             # no side-effects on the TV.
             live = await self._tcp_probe()
@@ -575,17 +612,22 @@ class SamsungTizenAdapter(RemoteAdapter):
     async def turn_off(self) -> None:
         """Send KEY_POWER (terminal — TV closes the websocket).
 
-        We don't probe before sending — if turn_off was called explicitly
-        (or via POWER toggle which already probed), we just try. If the TV
-        is already off, _send_key will fail and that's fine.
+        KEY_POWER is a toggle, so we skip it when the TV reports standby —
+        otherwise turning off a TV that is already off would wake it.
+
+        If the TV doesn't report its power state we just try. If it is
+        unreachable, _send_key will fail and that's fine.
 
         Marks powered_on=False and keeps available=True so subsequent
         commands can still flow (next button press will probe and
         reconnect as needed).
         """
         try:
-            await self._send_key("KEY_POWER")
-            _LOGGER.debug("Samsung KEY_POWER sent for standby")
+            if await self._get_power_state() == "standby":
+                _LOGGER.debug("Samsung turn_off: already in standby")
+            else:
+                await self._send_key("KEY_POWER")
+                _LOGGER.debug("Samsung KEY_POWER sent for standby")
         except Exception as err:  # noqa: BLE001
             _LOGGER.debug(
                 "turn_off: send exception (expected during shutdown): %s", err
